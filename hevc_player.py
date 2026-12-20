@@ -12,7 +12,10 @@ import sounddevice as sd
 from PIL import Image, ImageTk
 
 AUDIO_RATE = 48000
-QUEUE_MAX = 400
+# Video frames decoded ahead of display. Was 400 (~13s at 30fps): the
+# demux thread burned CPU/memory decoding frames that _drain_video then
+# threw away once the clock ran past them. 60 is ~2s, same as the audio cap.
+QUEUE_MAX = 60
 
 BG = "#0a0c11"
 PANEL = "#11141c"
@@ -29,6 +32,21 @@ FONT = "Segoe UI"
 
 def clamp(v, lo, hi):
     return lo if v < lo else hi if v > hi else v
+
+
+def _fit_size(iw, ih, cw, ch, max_scale=None):
+    """Aspect-preserving display size for a iw×ih frame in a cw×ch canvas.
+
+    round(), not int(): int() truncation gave 1px mismatches between the
+    demux thread's size and _render_current's, which re-ran the PIL resize
+    on the Tk thread every frame. max_scale=1.0 keeps the demux thread
+    from upscaling small videos to full-canvas RGB (memory blow-up);
+    _render_current handles upscaling instead.
+    """
+    s = min(cw / iw, ch / ih)
+    if max_scale is not None:
+        s = min(s, max_scale)
+    return max(1, round(iw * s)), max(1, round(ih * s))
 
 
 def _rgb(c):
@@ -183,7 +201,7 @@ class Slider(tk.Canvas):
 
     def set_frac(self, f):
         f = clamp(f, 0.0, 1.0)
-        if not self.drag and abs(f - self.frac) > 1e-4:
+        if not self.drag and abs(f - self.frac) > 0.001:
             self.frac = f
             self.redraw()
 
@@ -240,7 +258,9 @@ class Slider(tk.Canvas):
         track = TRACK if self.enabled else mix(TRACK, BG, 0.4)
         round_rect(self, pad, cy - th / 2, w - pad, cy + th / 2, th / 2,
                    fill=track, outline="")
-        n = max(16, int((x - pad) / 4))
+        # Gradient fill in a fixed 24 steps, not one rectangle per 4px.
+        # Was ~250 canvas items per redraw, 67 redraws/sec from _pump.
+        n = 24
         for i in range(n):
             t0 = i / n
             xa = pad + t0 * (x - pad)
@@ -295,6 +315,13 @@ class Player:
         self.img_id = None
         self.last_pump = time.monotonic()
         self.wall_t = 0.0
+        # Display size the demux thread scales frames to (set on the main
+        # thread by _on_canvas_resize; (0, 0) until the first Configure
+        # event). One tuple so the demux thread never sees a new width
+        # with an old height.
+        self.disp = (0, 0)
+        self.last_bar = 0.0
+        self._scale_logged = False
 
         self.osd_items = []
         self.osd_job = None
@@ -303,7 +330,7 @@ class Player:
 
         self.canvas = tk.Canvas(root, bg="#000000", highlightthickness=0)
         self.canvas.pack(fill=tk.BOTH, expand=True)
-        self.canvas.bind("<Configure>", lambda e: self._render_current())
+        self.canvas.bind("<Configure>", self._on_canvas_resize)
         self.canvas.bind("<Button-1>", self._canvas_click)
         self.canvas.bind("<Double-Button-1>", self._canvas_double)
 
@@ -490,14 +517,26 @@ class Player:
         self.played_samples = 0
         self.current_frame = None
 
-    def _start_demux(self):
+    def _start_demux(self, prev=None, seek_to=None):
         self.gen += 1
         self.eof.clear()
         self.demux_thread = threading.Thread(target=self._demux_loop,
-                                             args=(self.gen,), daemon=True)
+                                             args=(self.gen, prev, seek_to),
+                                             daemon=True)
         self.demux_thread.start()
 
-    def _demux_loop(self, gen):
+    def _demux_loop(self, gen, prev=None, seek_to=None):
+        # The old thread is joined HERE, off the Tk thread, before this
+        # thread touches the container. Joining it on the main thread in
+        # seek_time (or not waiting at all) let two threads use the same
+        # PyAV container at once — it is not thread-safe.
+        if prev is not None and prev is not threading.current_thread():
+            prev.join(timeout=5.0)
+        if seek_to is not None:
+            try:
+                self.container.seek(int(seek_to * 1_000_000), backward=True)
+            except Exception:
+                pass
         try:
             streams = [s for s in (self.vstream, self.astream) if s is not None]
             resamp = None
@@ -512,7 +551,14 @@ class Player:
                     if pts is None:
                         pts = self.vfallback
                         self.vfallback += self.frame_dur
-                    self._put(self.video_q, (pts, frame), gen)
+                    # Scale + convert to rgb24 here, in the demux thread,
+                    # with libswscale (C, ~3ms for 1080p). Doing it in
+                    # _render_current on the Tk thread cost ~40ms/frame
+                    # (to_ndarray + PIL BILINEAR resize) and starved the UI.
+                    # _render_current then only does a small to_ndarray +
+                    # PhotoImage. Falls back to the original frame on error.
+                    frame = self._scale_frame(frame)
+                    self._put(self.video_q, (gen, pts, frame), gen)
                 elif isinstance(frame, av.AudioFrame) and resamp is not None:
                     out = resamp.resample(frame)
                     if isinstance(out, av.AudioFrame):
@@ -526,11 +572,55 @@ class Player:
             if gen == self.gen:
                 self.eof.set()
 
+    def _scale_frame(self, frame):
+        dw, dh = self.disp
+        if dw < 64 or dh < 64:
+            return frame
+        iw, ih = frame.width, frame.height
+        if iw <= 0 or ih <= 0:
+            return frame
+        nw, nh = _fit_size(iw, ih, dw, dh, max_scale=1.0)
+        try:
+            if (nw, nh) != (iw, ih):
+                return frame.reformat(width=nw, height=nh, format="rgb24",
+                                      src_colorspace=frame.colorspace)
+            return frame.reformat(format="rgb24",
+                                  src_colorspace=frame.colorspace)
+        except Exception:
+            try:
+                if (nw, nh) != (iw, ih):
+                    return frame.reformat(width=nw, height=nh, format="rgb24")
+                return frame.reformat(format="rgb24")
+            except Exception as e:
+                if not self._scale_logged:
+                    self._scale_logged = True
+                    print(f"hevc_player: reformat failed, "
+                          f"showing unscaled frame: {e}", file=sys.stderr)
+                return frame
+
+    def _on_canvas_resize(self, _e):
+        self.disp = (max(self.canvas.winfo_width(), 64),
+                     max(self.canvas.winfo_height(), 64))
+        self._render_current()
+
     def _put(self, q, item, gen):
+        # Usually block when the queue is full: that back-pressures the
+        # demux thread instead of burning CPU decoding frames _drain_video
+        # would drop anyway. But blocking can deadlock — the same loop
+        # demuxes audio, and if it stalls on a full video queue the audio
+        # clock (the master clock) runs dry, _drain_video never pops, and
+        # the queue never frees. That happens with long video-only
+        # stretches in the file. So if the audio buffer is empty, drop
+        # the frame instead and let the demux loop reach the audio packets.
         while len(q) >= QUEUE_MAX:
             if gen != self.gen or self.stopping.is_set():
                 return
+            if (self.astream is not None and self.audio_ok
+                    and not self.abuf):
+                return
             time.sleep(0.01)
+        if gen != self.gen or self.stopping.is_set():
+            return
         q.append(item)
 
     def _put_audio(self, pcm, gen):
@@ -538,6 +628,8 @@ class Player:
             if gen != self.gen or self.stopping.is_set():
                 return
             time.sleep(0.01)
+        if gen != self.gen or self.stopping.is_set():
+            return
         self.abuf.append(pcm)
         self.buffered_samples += len(pcm)
 
@@ -568,7 +660,12 @@ class Player:
         return self.wall_t
 
     def _pump(self):
-        if self.stopping.is_set():
+        # winfo_exists() itself raises TclError once the root is gone.
+        try:
+            alive = self.root.winfo_exists()
+        except tk.TclError:
+            return
+        if self.stopping.is_set() or not alive:
             return
         now = time.monotonic()
         dt = now - self.last_pump
@@ -590,7 +687,12 @@ class Player:
             return
         if self.pending_show:
             while self.video_q:
-                ft, fr = self.video_q[0]
+                g, ft, fr = self.video_q[0]
+                if g != self.gen:
+                    # Stale frame from the pre-seek thread: drop it instead
+                    # of stalling _drain_video on its pts.
+                    self.video_q.popleft()
+                    continue
                 if ft < self.skip_until - 0.02:
                     self.video_q.popleft()
                     continue
@@ -605,7 +707,10 @@ class Player:
         clock = self._clock()
         shown = False
         while self.video_q:
-            ft, fr = self.video_q[0]
+            g, ft, fr = self.video_q[0]
+            if g != self.gen:
+                self.video_q.popleft()
+                continue
             if ft <= clock + 0.005:
                 self.video_q.popleft()
                 self.current_frame = fr
@@ -626,21 +731,46 @@ class Player:
             return
         pil = Image.fromarray(arr)
         iw, ih = pil.size
-        s = min(cw / iw, ch / ih)
-        nw, nh = max(1, int(iw * s)), max(1, int(ih * s))
+        nw, nh = _fit_size(iw, ih, cw, ch)
+        # Normally a no-op: the demux thread already scaled the frame to
+        # this size (same _fit_size, so no 1px mismatch). Only resizes for
+        # a paused frame after a window resize, where no new frame is
+        # coming to replace it — including upscaling a small video.
         if (nw, nh) != (iw, ih):
             pil = pil.resize((nw, nh), Image.BILINEAR)
-        self.photo = ImageTk.PhotoImage(pil)
-        if self.img_id is None:
-            self.img_id = self.canvas.create_image(cw // 2, ch // 2, image=self.photo)
+        # Reuse one PhotoImage and paste each frame into it, instead of
+        # allocating a new Tk image per frame (measured ~12ms vs ~3ms per
+        # frame under Xvfb). Only recreate it when the size changes.
+        new_photo = (self.photo is None or self.photo.width() != nw
+                     or self.photo.height() != nh)
+        if new_photo:
+            self.photo = ImageTk.PhotoImage(pil)
         else:
+            try:
+                self.photo.paste(pil)
+            except Exception:
+                self.photo = ImageTk.PhotoImage(pil)
+                new_photo = True
+        # The canvas item is created whenever it is missing, independent
+        # of the photo branch — a same-size frame must never paste into
+        # an image no item displays.
+        if self.img_id is None:
+            self.img_id = self.canvas.create_image(cw // 2, ch // 2,
+                                                   image=self.photo)
+        elif new_photo:
             self.canvas.itemconfig(self.img_id, image=self.photo)
-            self.canvas.coords(self.img_id, cw // 2, ch // 2)
+        self.canvas.coords(self.img_id, cw // 2, ch // 2)
         self.canvas.tag_lower(self.img_id)
 
     def _update_bar(self):
         if self.duration <= 0 or self.seek.drag:
             return
+        # 10Hz is plenty for a seek bar; updating every 15ms pump made
+        # Slider.redraw rebuild the whole bar ~67x/sec on the UI thread.
+        now = time.monotonic()
+        if now - self.last_bar < 0.1:
+            return
+        self.last_bar = now
         t = clamp(self._clock(), 0.0, self.duration)
         self.seek.set_frac(t / self.duration)
         self.lbl_cur.configure(text=self.fmt(t))
@@ -724,9 +854,11 @@ class Player:
             return
         t = clamp(t, 0.0, max(self.duration, 0.0))
         self.gen += 1
-        th = self.demux_thread
-        if th is not None and th.is_alive():
-            th.join(timeout=0.5)
+        # No join here: the old thread is joined by the new demux thread
+        # (_demux_loop) before it touches the container, so seeking
+        # never blocks the UI — and the container.seek itself also moves
+        # into the new thread for the same reason.
+        prev = self.demux_thread
         if self.stream is not None:
             self.stream.stop()
         self.video_q.clear()
@@ -740,13 +872,10 @@ class Player:
         self.vfallback = t
         self.eof.clear()
         self.pending_show = True
-        try:
-            self.container.seek(int(t * 1_000_000), backward=True)
-        except Exception:
-            pass
+        self.last_bar = 0.0
         if self.stream is not None:
             self.stream.start()
-        self._start_demux()
+        self._start_demux(prev=prev, seek_to=t)
         self.lbl_cur.configure(text=self.fmt(t))
         self._activity()
 
